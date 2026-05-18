@@ -1,0 +1,6 @@
+{
+  "name": "process-cartographer",
+  "version": "1.0.0",
+  "description": "Screen recording to flowchart, powered by Claude vision",
+  "private": true
+}

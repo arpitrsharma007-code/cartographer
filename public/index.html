@@ -1,0 +1,1401 @@
+<div id="root"></div>
+
+<script type="module">
+import React, { useState, useRef, useEffect } from "https://esm.sh/react@18.3.1";
+import ReactDOM from "https://esm.sh/react-dom@18.3.1/client";
+import { jsPDF } from "https://esm.sh/jspdf@2.5.1";
+
+const h = React.createElement;
+
+const MAX_DURATION = 90;
+const DEFAULT_INTERVAL = 5;
+const DEDUP_THRESHOLD = 8;
+
+function perceptualHash(canvas) {
+  const tmp = document.createElement("canvas");
+  tmp.width = 16; tmp.height = 16;
+  const ctx = tmp.getContext("2d");
+  ctx.drawImage(canvas, 0, 0, 16, 16);
+  const data = ctx.getImageData(0, 0, 16, 16).data;
+  const grays = [];
+  for (let i = 0; i < data.length; i += 4) {
+    grays.push((data[i] + data[i+1] + data[i+2]) / 3);
+  }
+  const avg = grays.reduce((a, b) => a + b, 0) / grays.length;
+  return grays.map(g => g > avg ? 1 : 0).join("");
+}
+
+function hammingDistance(a, b) {
+  if (!a || !b || a.length !== b.length) return Infinity;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+  return d;
+}
+
+// Word-wrap a label into N lines so it fits inside a box of given width
+function wrapLabel(label, maxCharsPerLine = 22) {
+  if (!label) return [""];
+  const words = label.split(/\s+/);
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    if ((cur + " " + w).trim().length <= maxCharsPerLine) {
+      cur = (cur + " " + w).trim();
+    } else {
+      if (cur) lines.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [""];
+}
+
+// Custom flowchart renderer — pure SVG, no foreignObject, no third-party libs
+function FlowChart({ steps, svgRef }) {
+  if (!steps || !steps.length) {
+    return h("div", { className: "flow-empty" }, "No steps to display");
+  }
+
+  // Layout constants
+  const BOX_WIDTH = 340;
+  const TERMINAL_WIDTH = 140;
+  const TERMINAL_HEIGHT = 48;
+  const VERTICAL_GAP = 36;
+  const PADDING_X = 60;
+  const PADDING_Y = 40;
+  const CLICKED_FONT_SIZE = 15;
+  const PURPOSE_FONT_SIZE = 12;
+  const CLICKED_LINE_HEIGHT = 19;
+  const PURPOSE_LINE_HEIGHT = 16;
+  const TEXT_PADDING_Y = 14;
+  const GAP_BETWEEN_TEXTS = 8;
+
+  // Build node list: Start → steps → End
+  const nodes = [
+    { id: "start", clicked: "Start", purpose: "", type: "terminal" },
+    ...steps.map((s, i) => ({
+      id: `s${i}`,
+      clicked: s.clicked || s.title || `Step ${i + 1}`,
+      purpose: s.purpose || s.detail || "",
+      type: s.type === "decision" ? "decision" : "action"
+    })),
+    { id: "end", clicked: "End", purpose: "", type: "terminal" }
+  ];
+
+  // Pre-compute wrapped labels and per-node heights
+  const nodesWithLayout = nodes.map(n => {
+    const isTerminal = n.type === "terminal";
+    if (isTerminal) {
+      return {
+        ...n,
+        clickedLines: [n.clicked],
+        purposeLines: [],
+        w: TERMINAL_WIDTH,
+        h: TERMINAL_HEIGHT
+      };
+    }
+    const clickedLines = wrapLabel(n.clicked, 32);
+    const purposeLines = n.purpose ? wrapLabel(n.purpose, 44) : [];
+    const textHeight =
+      clickedLines.length * CLICKED_LINE_HEIGHT +
+      (purposeLines.length ? GAP_BETWEEN_TEXTS + purposeLines.length * PURPOSE_LINE_HEIGHT : 0);
+    const nodeH = textHeight + TEXT_PADDING_Y * 2;
+    return { ...n, clickedLines, purposeLines, w: BOX_WIDTH, h: nodeH };
+  });
+
+  // Vertical positioning
+  let yCursor = PADDING_Y;
+  const positioned = nodesWithLayout.map(n => {
+    const node = { ...n, y: yCursor };
+    yCursor += n.h + VERTICAL_GAP;
+    return node;
+  });
+  const totalHeight = yCursor - VERTICAL_GAP + PADDING_Y;
+  const totalWidth = BOX_WIDTH + PADDING_X * 2;
+  const centerX = totalWidth / 2;
+
+  // Render
+  return h("svg", {
+    ref: svgRef,
+    viewBox: `0 0 ${totalWidth} ${totalHeight}`,
+    width: "100%",
+    style: { maxWidth: totalWidth + "px", height: "auto", display: "block", margin: "0 auto" }
+  },
+    h("defs", null,
+      h("marker", {
+        id: "arrowhead",
+        markerWidth: 10, markerHeight: 10,
+        refX: 8, refY: 5,
+        orient: "auto"
+      },
+        h("path", {
+          d: "M 0 0 L 10 5 L 0 10 z",
+          fill: "#d4a574"
+        })
+      )
+    ),
+
+    // Arrows between consecutive nodes
+    positioned.slice(0, -1).map((n, i) => {
+      const next = positioned[i + 1];
+      const x1 = centerX;
+      const y1 = n.y + n.h;
+      const x2 = centerX;
+      const y2 = next.y;
+      return h("line", {
+        key: `arr-${i}`,
+        x1, y1, x2, y2: y2 - 2,
+        stroke: "#d4a574",
+        strokeWidth: 1.5,
+        markerEnd: "url(#arrowhead)"
+      });
+    }),
+
+    // Nodes
+    positioned.map((n, i) => {
+      const x = centerX - n.w / 2;
+
+      let shape;
+      if (n.type === "terminal") {
+        shape = h("rect", {
+          x, y: n.y, width: n.w, height: n.h,
+          rx: n.h / 2, ry: n.h / 2,
+          fill: "#1f1f1d",
+          stroke: "#d4a574",
+          strokeWidth: 1.5
+        });
+      } else if (n.type === "decision") {
+        const cx = centerX, cy = n.y + n.h / 2;
+        const hw = n.w / 2 + 20, hh = n.h / 2 + 10;
+        shape = h("polygon", {
+          points: `${cx},${cy - hh} ${cx + hw},${cy} ${cx},${cy + hh} ${cx - hw},${cy}`,
+          fill: "#1f1f1d",
+          stroke: "#d4a574",
+          strokeWidth: 1.5
+        });
+      } else {
+        shape = h("rect", {
+          x, y: n.y, width: n.w, height: n.h,
+          rx: 4, ry: 4,
+          fill: "#1f1f1d",
+          stroke: "#d4a574",
+          strokeWidth: 1.5
+        });
+      }
+
+      // Text rendering
+      if (n.type === "terminal") {
+        return h("g", { key: `node-${i}` },
+          shape,
+          h("text", {
+            x: centerX,
+            y: n.y + n.h / 2,
+            textAnchor: "middle",
+            dominantBaseline: "middle",
+            fill: "#f5f5f0",
+            fontFamily: "Georgia, serif",
+            fontSize: CLICKED_FONT_SIZE,
+            fontStyle: "italic"
+          }, n.clicked)
+        );
+      }
+
+      // Action/decision node: two text blocks stacked
+      const clickedStartY = n.y + TEXT_PADDING_Y + CLICKED_LINE_HEIGHT * 0.7;
+      const purposeStartY = clickedStartY + (n.clickedLines.length - 1) * CLICKED_LINE_HEIGHT + GAP_BETWEEN_TEXTS + PURPOSE_LINE_HEIGHT * 0.5;
+
+      return h("g", { key: `node-${i}` },
+        shape,
+        h("text", {
+          x: centerX,
+          y: clickedStartY,
+          textAnchor: "middle",
+          fill: "#d4a574",
+          fontFamily: "Georgia, serif",
+          fontSize: CLICKED_FONT_SIZE,
+          fontWeight: "600"
+        },
+          n.clickedLines.map((line, li) => h("tspan", {
+            key: li,
+            x: centerX,
+            dy: li === 0 ? 0 : CLICKED_LINE_HEIGHT
+          }, line))
+        ),
+        n.purposeLines.length > 0 && h("text", {
+          x: centerX,
+          y: purposeStartY,
+          textAnchor: "middle",
+          fill: "#aaa",
+          fontFamily: "Georgia, serif",
+          fontSize: PURPOSE_FONT_SIZE,
+          fontStyle: "italic"
+        },
+          n.purposeLines.map((line, li) => h("tspan", {
+            key: li,
+            x: centerX,
+            dy: li === 0 ? 0 : PURPOSE_LINE_HEIGHT
+          }, line))
+        )
+      );
+    })
+  );
+}
+
+function App() {
+  const [status, setStatus] = useState("idle");
+  const [frames, setFrames] = useState([]);
+  const [skippedCount, setSkippedCount] = useState(0);
+  const [steps, setSteps] = useState([]);
+  const [processSummary, setProcessSummary] = useState("");
+  const [error, setError] = useState("");
+  const [intervalSec, setIntervalSec] = useState(DEFAULT_INTERVAL);
+  const [processName, setProcessName] = useState("");
+  const [elapsed, setElapsed] = useState(0);
+  const [analysisProgress, setAnalysisProgress] = useState({ current: 0, total: 0 });
+  const [frameLog, setFrameLog] = useState([]);
+  const [showFrameLog, setShowFrameLog] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [editingIndex, setEditingIndex] = useState(-1);
+  const [editClicked, setEditClicked] = useState("");
+  const [editPurpose, setEditPurpose] = useState("");
+
+  const streamRef = useRef(null);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const captureIntervalRef = useRef(null);
+  const elapsedIntervalRef = useRef(null);
+  const autoStopRef = useRef(null);
+  const flowSvgRef = useRef(null);
+  const framesRef = useRef([]);
+  const lastHashRef = useRef(null);
+  const skippedRef = useRef(0);
+
+  useEffect(() => { framesRef.current = frames; }, [frames]);
+
+  const startRecording = async () => {
+    setError(""); setFrames([]); setSteps([]); setProcessSummary("");
+    setElapsed(0); setSkippedCount(0); setFrameLog([]); setShowFrameLog(false);
+    lastHashRef.current = null;
+    skippedRef.current = 0;
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 5 }, audio: false
+      });
+      streamRef.current = stream;
+      const video = videoRef.current;
+      video.srcObject = stream;
+      await video.play();
+
+      stream.getVideoTracks()[0].onended = () => stopRecording();
+
+      setStatus("recording");
+      const start = Date.now();
+      elapsedIntervalRef.current = setInterval(() => {
+        setElapsed(Math.floor((Date.now() - start) / 1000));
+      }, 250);
+
+      autoStopRef.current = setTimeout(() => stopRecording(), MAX_DURATION * 1000);
+
+      captureFrame();
+      captureIntervalRef.current = setInterval(captureFrame, intervalSec * 1000);
+    } catch (e) {
+      setError("Couldn't start recording: " + e.message);
+      setStatus("idle");
+    }
+  };
+
+  const captureFrame = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !video.videoWidth) return;
+
+    const maxW = 1280;
+    const scale = Math.min(1, maxW / video.videoWidth);
+    canvas.width = video.videoWidth * scale;
+    canvas.height = video.videoHeight * scale;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const hash = perceptualHash(canvas);
+    if (lastHashRef.current) {
+      const dist = hammingDistance(hash, lastHashRef.current);
+      if (dist < DEDUP_THRESHOLD) {
+        skippedRef.current += 1;
+        setSkippedCount(skippedRef.current);
+        return;
+      }
+    }
+    lastHashRef.current = hash;
+
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+    setFrames(prev => [...prev, { dataUrl, timestamp: Date.now() }]);
+  };
+
+  const stopRecording = () => {
+    if (captureIntervalRef.current) { clearInterval(captureIntervalRef.current); captureIntervalRef.current = null; }
+    if (elapsedIntervalRef.current) { clearInterval(elapsedIntervalRef.current); elapsedIntervalRef.current = null; }
+    if (autoStopRef.current) { clearTimeout(autoStopRef.current); autoStopRef.current = null; }
+    if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
+    streamRef.current = null;
+    setStatus("analyzing");
+    setTimeout(() => analyzeFrames(framesRef.current), 300);
+  };
+
+  const analyzeFrames = async (capturedFrames) => {
+    if (!capturedFrames.length) {
+      setError("No distinct frames captured. The screen didn't change enough — try recording with more visible action.");
+      setStatus("idle");
+      return;
+    }
+
+    try {
+      setAnalysisProgress({ current: 0, total: capturedFrames.length });
+      const frameDescriptions = [];
+      const batchSize = 3;
+
+      for (let i = 0; i < capturedFrames.length; i += batchSize) {
+        const batch = capturedFrames.slice(i, i + batchSize);
+        const batchResults = await Promise.all(batch.map(async (frame, idx) => {
+          const frameNum = i + idx + 1;
+          const base64 = frame.dataUrl.split(",")[1];
+          const res = await fetch("/api/analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: "claude-sonnet-4-20250514",
+              max_tokens: 250,
+              messages: [{
+                role: "user",
+                content: [
+                  { type: "image", source: { type: "base64", media_type: "image/jpeg", data: base64 }},
+                  { type: "text", text: `This is frame ${frameNum} of a screen recording of an office workflow${processName ? ` called "${processName}"` : ""}.
+
+CRITICAL: The user has enabled a CLICK HIGHLIGHTER tool that draws a visible mark (typically a yellow/colored ring, dot, or ripple) at every click location. Look carefully for this mark — if present, it pinpoints exactly what the user just clicked.
+
+For each frame, identify:
+1. Whether a click mark is visible, and if so, what UI element is at that location.
+2. What screen/state the user is on.
+3. The action they took to reach this state (use the click mark if visible, otherwise infer from what changed).
+
+Return ONLY a JSON object (no markdown fences, no preamble):
+
+{
+  "app": "name of the application or website visible (e.g. 'Control Tower', 'Car IQ Pay', 'Gmail') or 'Desktop' if no app is in focus",
+  "screen": "which screen/view within the app (e.g. 'vehicle details page', 'driver list', 'compose window')",
+  "click_visible": true or false — is there a click highlight mark visible in this frame?,
+  "clicked_element": "if click_visible is true, name the exact UI element under the click mark (e.g. 'Phone tab', 'Search button', 'Vehicle 175 row', 'Edit pencil icon'). If click_visible is false, your best inference of what action got the user to this state (e.g. 'Switched to Car IQ Pay', 'Opened vehicle details') or 'unclear' if you cannot tell.",
+  "why": "WHY this click/action matters in 10 words or fewer (e.g. 'to switch from phone tab to email tab', 'to drill into vehicle details')",
+  "data_visible": "key data, IDs, names, or numbers visible — under 15 words, or 'none'",
+  "is_signal": true or false — set false ONLY for loading spinners, blank transitions, or fully unchanged repeats.
+}
+
+Rules:
+- Do NOT use the word "viewing" anywhere. If unclear, say "unclear".
+- If you see a click mark, trust it. Name the element under it with confidence.
+- If no click mark is visible (state-only frame), name the action that brought them here.` }
+                ]
+              }]
+            })
+          });
+          const data = await res.json();
+          let raw = data.content?.filter(c => c.type === "text").map(c => c.text).join("").trim() || "{}";
+          raw = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+          let parsed;
+          try { parsed = JSON.parse(raw); }
+          catch { parsed = { app: "Unknown", screen: "", click_visible: false, clicked_element: "unclear", why: raw.slice(0, 80), data_visible: "none", is_signal: true }; }
+          return { frameNum, ...parsed, timestamp: frame.timestamp };
+        }));
+        frameDescriptions.push(...batchResults);
+        setAnalysisProgress({ current: Math.min(i + batchSize, capturedFrames.length), total: capturedFrames.length });
+      }
+
+      // Keep all frames in the visible breakdown, but only feed "signal" frames to synthesis
+      const signalFrames = frameDescriptions.filter(f => f.is_signal !== false);
+      const framesForSynthesis = signalFrames.length >= 2 ? signalFrames : frameDescriptions;
+
+      const descBlock = framesForSynthesis.map(f =>
+        `Frame ${f.frameNum} | app: ${f.app} | screen: ${f.screen} | ${f.click_visible ? "[CLICK SEEN]" : "[no click mark]"} | element: ${f.clicked_element || "unclear"} | why: ${f.why || "?"}${f.data_visible && f.data_visible !== "none" ? ` | data: ${f.data_visible}` : ""}`
+      ).join("\n");
+      setFrameLog(frameDescriptions);
+
+      const synthRes = await fetch("/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1500,
+          messages: [{
+            role: "user",
+            content: `You are reconstructing a workflow from structured frame-by-frame observations of a screen recording. Each frame line shows what app/screen was visible, whether a click was seen (marked [CLICK SEEN] vs [no click mark]), and the element clicked or action taken.
+
+The user had a CLICK HIGHLIGHTER enabled, so frames marked [CLICK SEEN] have high-confidence click identification. Frames with [no click mark] show state transitions (the user navigated to a new screen but the click that got them there happened between captured frames).
+
+YOUR JOB: produce a workflow showing what the user DID at each meaningful stage.
+
+STRICT RULES:
+
+1. The "clicked" field of each step should be a concrete ACTION:
+   - For [CLICK SEEN] frames: use the named UI element (e.g. "Phone tab", "Edit pencil icon", "Search button")
+   - For [no click mark] state transitions: name the action that bridges the states (e.g. "Switch to Car IQ Pay", "Open vehicle details")
+   - NEVER use "viewing", "Review X", or a bare screen name. NEVER paraphrase a click into a screen name.
+
+2. Group consecutive frames showing the SAME state (no click, same screen) into ONE step. Don't repeat steps.
+
+3. Group multiple [CLICK SEEN] frames on the same element (e.g. clicking and re-clicking) into ONE step.
+
+4. Every step must include "frame_range": [first_frame, last_frame].
+
+5. Purpose: one specific sentence explaining why this action matters in the workflow, using data from frames (VINs, IDs, names) when relevant.
+
+6. Aim for 4–8 steps. Each meaningful action = one step.
+
+Output ONLY valid JSON, no preamble, no markdown fences:
+
+{
+  "title": "Concrete title naming the process and main apps (5-9 words)",
+  "summary": "2 sentence summary of what was done and why.",
+  "steps": [
+    {
+      "id": 1,
+      "clicked": "Phone tab",
+      "purpose": "Switches to phone-number lookup to cross-reference customer by contact number.",
+      "frame_range": [1, 2],
+      "type": "action"
+    }
+  ]
+}
+
+Step type values: "action" for regular steps; "decision" if the user pauses to evaluate and could branch (rare).
+
+Frame observations:
+${descBlock}
+
+REMEMBER: "clicked" describes an ACTION, never a passive state. The word "viewing" is forbidden in the "clicked" field.`
+          }]
+        })
+      });
+
+      const synthData = await synthRes.json();
+      let synthText = synthData.content?.filter(c => c.type === "text").map(c => c.text).join("").trim() || "";
+      synthText = synthText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+
+      const parsed = JSON.parse(synthText);
+      setSteps(parsed.steps || []);
+      setProcessSummary(parsed.summary || "");
+      if (parsed.title && !processName) setProcessName(parsed.title);
+      setStatus("done");
+    } catch (e) {
+      setError("Analysis failed: " + e.message);
+      setStatus("idle");
+    }
+  };
+
+  const reset = () => {
+    setStatus("idle"); setFrames([]); setSteps([]); setProcessSummary("");
+    setError(""); setElapsed(0); setProcessName(""); setSkippedCount(0);
+    setFrameLog([]); setShowFrameLog(false);
+    setEditingIndex(-1); setEditClicked(""); setEditPurpose("");
+    lastHashRef.current = null; skippedRef.current = 0;
+  };
+
+  const startEdit = (i) => {
+    setEditingIndex(i);
+    setEditClicked(steps[i].clicked || steps[i].title || "");
+    setEditPurpose(steps[i].purpose || steps[i].detail || "");
+  };
+
+  const cancelEdit = () => {
+    setEditingIndex(-1);
+    setEditClicked("");
+    setEditPurpose("");
+  };
+
+  const saveEdit = () => {
+    if (editingIndex < 0) return;
+    const trimmedClicked = editClicked.trim();
+    if (!trimmedClicked) return; // refuse empty
+    setSteps(prev => prev.map((s, idx) =>
+      idx === editingIndex
+        ? { ...s, clicked: trimmedClicked, purpose: editPurpose.trim(), edited: true }
+        : s
+    ));
+    cancelEdit();
+  };
+
+  const moveStep = (i, dir) => {
+    const target = i + dir;
+    if (target < 0 || target >= steps.length) return;
+    setSteps(prev => {
+      const next = [...prev];
+      [next[i], next[target]] = [next[target], next[i]];
+      return next;
+    });
+    // Keep editing context clean if user moved while editing
+    if (editingIndex === i) setEditingIndex(target);
+    else if (editingIndex === target) setEditingIndex(i);
+  };
+
+  const deleteStep = (i) => {
+    if (steps.length <= 1) return; // keep at least one
+    if (!confirm(`Delete step ${i + 1}? This can't be undone.`)) return;
+    setSteps(prev => prev.filter((_, idx) => idx !== i));
+    if (editingIndex === i) cancelEdit();
+    else if (editingIndex > i) setEditingIndex(editingIndex - 1);
+  };
+
+  const insertStepAfter = (i) => {
+    const newStep = {
+      clicked: "New step",
+      purpose: "Describe what this step does",
+      type: "action",
+      edited: true
+    };
+    setSteps(prev => {
+      const next = [...prev];
+      next.splice(i + 1, 0, newStep);
+      return next;
+    });
+    // Immediately open the new step for editing
+    setTimeout(() => startEdit(i + 1), 0);
+  };
+
+  const downloadPDF = async () => {
+    if (pdfBusy) return;
+    setPdfBusy(true);
+    try {
+      // 1. Convert SVG to PNG via canvas (so PDF gets a crisp embedded image)
+      const svg = flowSvgRef.current;
+      let pngDataUrl = null;
+      if (svg) {
+        const clone = svg.cloneNode(true);
+        clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+        // Get intrinsic size from viewBox
+        const vb = (clone.getAttribute("viewBox") || "0 0 460 800").split(/\s+/).map(Number);
+        const svgW = vb[2], svgH = vb[3];
+        clone.setAttribute("width", svgW);
+        clone.setAttribute("height", svgH);
+
+        const svgString = new XMLSerializer().serializeToString(clone);
+        const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(svgBlob);
+
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+
+        // Render at 2x for retina-quality PDF embed
+        const scale = 2;
+        const canvas = document.createElement("canvas");
+        canvas.width = svgW * scale;
+        canvas.height = svgH * scale;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#0a0a0a";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        pngDataUrl = canvas.toDataURL("image/png");
+      }
+
+      // 2. Build the PDF
+      const pdf = new jsPDF({ unit: "pt", format: "a4" });
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const margin = 48;
+      const contentW = pageW - margin * 2;
+      let y = margin;
+
+      // Cover header
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(20);
+      pdf.setTextColor(20, 20, 20);
+      const title = processName || "Untitled Process";
+      const titleLines = pdf.splitTextToSize(title, contentW);
+      pdf.text(titleLines, margin, y);
+      y += titleLines.length * 24 + 8;
+
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(10);
+      pdf.setTextColor(120, 120, 120);
+      const dateStr = new Date().toLocaleDateString("en-US", {
+        year: "numeric", month: "long", day: "numeric"
+      });
+      pdf.text(`Generated ${dateStr} · ${steps.length} steps`, margin, y);
+      y += 20;
+
+      // Divider
+      pdf.setDrawColor(212, 165, 116);
+      pdf.setLineWidth(0.8);
+      pdf.line(margin, y, pageW - margin, y);
+      y += 24;
+
+      // Summary
+      if (processSummary) {
+        pdf.setFont("helvetica", "italic");
+        pdf.setFontSize(11);
+        pdf.setTextColor(60, 60, 60);
+        const summaryLines = pdf.splitTextToSize(processSummary, contentW);
+        pdf.text(summaryLines, margin, y);
+        y += summaryLines.length * 15 + 16;
+      }
+
+      // Steps section header
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(11);
+      pdf.setTextColor(212, 165, 116);
+      pdf.text("THE PROCESS", margin, y);
+      y += 18;
+
+      // Steps
+      pdf.setTextColor(20, 20, 20);
+      steps.forEach((s, i) => {
+        const numStr = String(i + 1).padStart(2, "0");
+        const clicked = s.clicked || s.title || `Step ${i + 1}`;
+        const purpose = s.purpose || s.detail || "";
+
+        // Estimate height needed
+        const clickedLines = pdf.splitTextToSize(clicked, contentW - 32);
+        const purposeLines = purpose ? pdf.splitTextToSize(purpose, contentW - 32) : [];
+        const blockH = clickedLines.length * 16 + (purposeLines.length ? purposeLines.length * 13 + 6 : 0) + 14;
+
+        // Page break if needed
+        if (y + blockH > pageH - margin) {
+          pdf.addPage();
+          y = margin;
+        }
+
+        // Step number
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(10);
+        pdf.setTextColor(212, 165, 116);
+        pdf.text(numStr, margin, y + 12);
+
+        // Clicked (bold)
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(12);
+        pdf.setTextColor(20, 20, 20);
+        pdf.text(clickedLines, margin + 32, y + 12);
+        let stepY = y + 12 + clickedLines.length * 16;
+
+        // Purpose (italic, smaller)
+        if (purposeLines.length) {
+          pdf.setFont("helvetica", "italic");
+          pdf.setFontSize(10);
+          pdf.setTextColor(100, 100, 100);
+          pdf.text(purposeLines, margin + 32, stepY);
+          stepY += purposeLines.length * 13;
+        }
+
+        y = stepY + 12;
+      });
+
+      // Flow diagram page
+      if (pngDataUrl) {
+        pdf.addPage();
+        y = margin;
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(11);
+        pdf.setTextColor(212, 165, 116);
+        pdf.text("FLOW DIAGRAM", margin, y);
+        y += 20;
+
+        // Fit image to page
+        const imgProps = pdf.getImageProperties(pngDataUrl);
+        const ratio = imgProps.width / imgProps.height;
+        const maxImgH = pageH - y - margin;
+        let imgW = contentW;
+        let imgH = imgW / ratio;
+        if (imgH > maxImgH) {
+          imgH = maxImgH;
+          imgW = imgH * ratio;
+        }
+        const imgX = margin + (contentW - imgW) / 2;
+        pdf.addImage(pngDataUrl, "PNG", imgX, y, imgW, imgH);
+      }
+
+      // Footer on every page
+      const pageCount = pdf.internal.getNumberOfPages();
+      for (let p = 1; p <= pageCount; p++) {
+        pdf.setPage(p);
+        pdf.setFont("helvetica", "normal");
+        pdf.setFontSize(8);
+        pdf.setTextColor(160, 160, 160);
+        pdf.text(`Process Cartographer · ${p} / ${pageCount}`, pageW / 2, pageH - 20, { align: "center" });
+      }
+
+      pdf.save(`${(processName || "process").replace(/\s+/g, "_")}.pdf`);
+    } catch (e) {
+      console.error("PDF generation failed:", e);
+      alert("PDF export failed: " + e.message);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const formatTime = (s) => `${Math.floor(s/60).toString().padStart(2,"0")}:${(s%60).toString().padStart(2,"0")}`;
+  const remaining = Math.max(0, MAX_DURATION - elapsed);
+  const progressPct = (elapsed / MAX_DURATION) * 100;
+
+  return h("div", { className: "app" },
+    h("video", { ref: videoRef, style: { display: "none" }, muted: true, playsInline: true }),
+    h("canvas", { ref: canvasRef, style: { display: "none" }}),
+
+    h("header", { className: "header" },
+      h("div", { className: "brand" },
+        h("div", { className: "brand-mark" }, "◉ REC"),
+        h("div", { className: "brand-text" },
+          h("h1", null, "Process Cartographer"),
+          h("p", null, "90-second workflow → flowchart"))
+      )
+    ),
+
+    error && h("div", { className: "error" }, error),
+
+    status === "idle" && h("section", { className: "panel" },
+      h("h2", null, "01 — Set up"),
+      h("label", { className: "field" },
+        h("span", null, "Process name (optional)"),
+        h("input", {
+          type: "text",
+          value: processName,
+          onChange: (e) => setProcessName(e.target.value),
+          placeholder: "e.g. Daily merchant reconciliation"
+        })
+      ),
+      h("label", { className: "field" },
+        h("span", null, "Capture frame every"),
+        h("div", { className: "interval-row" },
+          h("input", {
+            type: "range", min: 2, max: 10, value: intervalSec,
+            onChange: (e) => setIntervalSec(parseInt(e.target.value))
+          }),
+          h("span", { className: "interval-readout" }, `${intervalSec}s`)
+        )
+      ),
+      h("p", { className: "hint" }, "Recording auto-stops at 1:30. For best click identification, enable a click highlighter tool (Windows: PowerToys Mouse Highlighter) so clicks are visible in the recording."),
+      h("button", { className: "primary", onClick: startRecording }, "Start recording →")
+    ),
+
+    status === "recording" && h("section", { className: "panel recording" },
+      h("div", { className: "rec-indicator" },
+        h("span", { className: "dot" }),
+        h("span", null, "RECORDING"),
+        h("span", { className: "timer" }, `${formatTime(elapsed)} / ${formatTime(MAX_DURATION)}`)
+      ),
+      h("div", { className: "time-bar" },
+        h("div", { className: "time-bar-fill", style: { width: `${progressPct}%` }})
+      ),
+      h("div", { className: "remaining" }, `${formatTime(remaining)} remaining`),
+      h("div", { className: "stats" },
+        h("div", { className: "stat" },
+          h("div", { className: "stat-num" }, frames.length),
+          h("div", { className: "stat-label" }, "frames kept")),
+        h("div", { className: "stat" },
+          h("div", { className: "stat-num" }, skippedCount),
+          h("div", { className: "stat-label" }, "duplicates skipped"))
+      ),
+      h("p", { className: "hint" }, "Walk through your process at a normal pace. The recording will auto-stop — or click below."),
+      h("button", { className: "primary stop", onClick: stopRecording }, "Stop & analyze ■")
+    ),
+
+    status === "analyzing" && h("section", { className: "panel" },
+      h("h2", null, "02 — Reading frames"),
+      h("p", { className: "hint" }, "Claude is reasoning about each captured frame and synthesizing the workflow."),
+      h("div", { className: "progress" },
+        h("div", { className: "progress-bar", style: {
+          width: analysisProgress.total ? `${(analysisProgress.current / analysisProgress.total) * 100}%` : "0%"
+        }})
+      ),
+      h("p", { className: "progress-text" },
+        analysisProgress.total
+          ? `${analysisProgress.current} / ${analysisProgress.total} frames read`
+          : "Preparing analysis...")
+    ),
+
+    status === "done" && h(React.Fragment, null,
+      h("section", { className: "panel" },
+        h("div", { className: "panel-head" },
+          h("h2", null, "03 — The process"),
+          h("span", { className: "edit-hint" }, "click any step to edit · drag with arrows to reorder")
+        ),
+        steps.length > 0 && h("ol", { className: "steps editable" },
+          steps.map((s, i) => {
+            const isEditing = editingIndex === i;
+            if (isEditing) {
+              return h("li", { key: i, className: "step-editing" },
+                h("div", { className: "step-num" }, String(i + 1).padStart(2, "0")),
+                h("div", { className: "step-body" },
+                  h("input", {
+                    type: "text",
+                    className: "edit-clicked-input",
+                    value: editClicked,
+                    onChange: (e) => setEditClicked(e.target.value),
+                    onKeyDown: (e) => {
+                      if (e.key === "Enter") { e.preventDefault(); saveEdit(); }
+                      else if (e.key === "Escape") { e.preventDefault(); cancelEdit(); }
+                    },
+                    placeholder: "What was clicked / done",
+                    autoFocus: true
+                  }),
+                  h("textarea", {
+                    className: "edit-purpose-input",
+                    value: editPurpose,
+                    onChange: (e) => setEditPurpose(e.target.value),
+                    onKeyDown: (e) => {
+                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEdit(); }
+                      else if (e.key === "Escape") { e.preventDefault(); cancelEdit(); }
+                    },
+                    placeholder: "Why this step matters",
+                    rows: 2
+                  }),
+                  h("div", { className: "edit-actions" },
+                    h("button", { className: "primary tiny", onClick: saveEdit }, "Save"),
+                    h("button", { className: "ghost tiny", onClick: cancelEdit }, "Cancel"),
+                    h("span", { className: "edit-hint-inline" }, "Enter to save · Esc to cancel")
+                  )
+                )
+              );
+            }
+            return h("li", { key: i, className: "step-row" },
+              h("div", { className: "step-num" }, String(i + 1).padStart(2, "0")),
+              h("div", { className: "step-body", onClick: () => startEdit(i) },
+                h("div", { className: "step-clicked" },
+                  s.clicked || s.title || `Step ${i + 1}`,
+                  s.edited && h("span", { className: "edited-badge" }, "edited"),
+                  !s.edited && Array.isArray(s.frame_range) && s.frame_range.length === 2 && h("span", { className: "frame-range-badge" },
+                    s.frame_range[0] === s.frame_range[1]
+                      ? `f${s.frame_range[0]}`
+                      : `f${s.frame_range[0]}–f${s.frame_range[1]}`
+                  )
+                ),
+                h("div", { className: "step-purpose" }, s.purpose || s.detail || "")
+              ),
+              h("div", { className: "step-controls" },
+                h("button", {
+                  className: "icon-btn",
+                  onClick: (e) => { e.stopPropagation(); moveStep(i, -1); },
+                  disabled: i === 0,
+                  title: "Move up"
+                }, "↑"),
+                h("button", {
+                  className: "icon-btn",
+                  onClick: (e) => { e.stopPropagation(); moveStep(i, 1); },
+                  disabled: i === steps.length - 1,
+                  title: "Move down"
+                }, "↓"),
+                h("button", {
+                  className: "icon-btn",
+                  onClick: (e) => { e.stopPropagation(); insertStepAfter(i); },
+                  title: "Insert step below"
+                }, "+"),
+                h("button", {
+                  className: "icon-btn danger",
+                  onClick: (e) => { e.stopPropagation(); deleteStep(i); },
+                  disabled: steps.length <= 1,
+                  title: "Delete step"
+                }, "×")
+              )
+            );
+          })
+        )
+      ),
+      h("section", { className: "panel" },
+        h("div", { className: "panel-head" },
+          h("h2", null, "04 — Flow diagram"),
+          h("div", { className: "actions" },
+            h("button", { className: "ghost", onClick: downloadPDF, disabled: pdfBusy },
+              pdfBusy ? "Generating..." : "Export PDF")
+          )
+        ),
+        h("div", { className: "flow-wrap" },
+          h(FlowChart, { steps, svgRef: flowSvgRef })
+        )
+      ),
+      frameLog.length > 0 && h("section", { className: "panel" },
+        h("div", { className: "panel-head" },
+          h("h2", null, `05 — What Claude saw (${frameLog.length} frames)`),
+          h("button", { className: "ghost", onClick: () => setShowFrameLog(!showFrameLog) },
+            showFrameLog ? "Hide" : "Show")
+        ),
+        showFrameLog && h("div", { className: "frame-log" },
+          frameLog.map((f, i) => h("div", {
+            key: i,
+            className: "frame-row" + (f.is_signal === false ? " noise" : "")
+          },
+            h("div", { className: "frame-num" }, `f${f.frameNum}`),
+            h("div", { className: "frame-meta" },
+              h("div", { className: "frame-app" },
+                h("strong", null, f.app || "?"),
+                f.screen && h("span", { className: "frame-screen" }, ` · ${f.screen}`),
+                f.click_visible && h("span", { className: "click-tag" }, " click seen"),
+                f.is_signal === false && h("span", { className: "noise-tag" }, " noise")
+              ),
+              h("div", { className: "frame-clicked" },
+                h("span", { className: "frame-label" }, f.click_visible ? "clicked: " : "did: "),
+                f.clicked_element || "—"
+              ),
+              f.why && h("div", { className: "frame-why" },
+                h("span", { className: "frame-label" }, "why: "),
+                f.why
+              ),
+              f.data_visible && f.data_visible !== "none" && h("div", { className: "frame-data" }, `data: ${f.data_visible}`)
+            )
+          ))
+        )
+      ),
+      h("div", { className: "footer-actions" },
+        h("button", { className: "primary", onClick: reset }, "Record another →")
+      )
+    )
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+</script>
+
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #0a0a0a;
+    color: #f5f5f0;
+    font-family: 'Georgia', 'Times New Roman', serif;
+    min-height: 100vh;
+    padding: 32px 20px 60px;
+  }
+  .app { max-width: 920px; margin: 0 auto; }
+
+  .header { border-bottom: 1px solid #2a2a2a; padding-bottom: 28px; margin-bottom: 36px; }
+  .brand { display: flex; align-items: baseline; gap: 18px; }
+  .brand-mark {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    letter-spacing: 0.25em;
+    color: #d4a574;
+    border: 1px solid #d4a574;
+    padding: 6px 10px;
+    border-radius: 2px;
+  }
+  .brand-text h1 {
+    font-size: 32px;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    font-style: italic;
+  }
+  .brand-text p {
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    color: #888;
+    letter-spacing: 0.05em;
+    margin-top: 4px;
+  }
+
+  .panel {
+    background: #131311;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    padding: 28px 32px;
+    margin-bottom: 24px;
+  }
+  .panel h2 {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    letter-spacing: 0.25em;
+    color: #d4a574;
+    font-weight: 400;
+    margin-bottom: 20px;
+    text-transform: uppercase;
+  }
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .panel-head h2 { margin-bottom: 0; }
+
+  .field { display: block; margin-bottom: 20px; }
+  .field > span {
+    display: block;
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    color: #888;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+  }
+  .field input[type="text"],
+  .field textarea {
+    width: 100%;
+    background: #0a0a0a;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    padding: 12px 14px;
+    color: #f5f5f0;
+    font-family: Georgia, serif;
+    font-size: 15px;
+    transition: border-color 0.2s;
+    resize: vertical;
+    line-height: 1.5;
+  }
+  .field input[type="text"]:focus,
+  .field textarea:focus { outline: none; border-color: #d4a574; }
+  .interval-row { display: flex; align-items: center; gap: 14px; }
+  .field input[type="range"] { flex: 1; accent-color: #d4a574; }
+  .interval-readout {
+    font-family: 'Courier New', monospace;
+    font-size: 14px;
+    color: #d4a574;
+    min-width: 30px;
+    text-align: right;
+  }
+
+  .hint { font-size: 13px; color: #888; font-style: italic; margin-bottom: 18px; }
+
+  button {
+    cursor: pointer;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    padding: 12px 22px;
+    border-radius: 2px;
+    border: 1px solid transparent;
+    transition: all 0.18s ease;
+  }
+  button.primary {
+    background: #d4a574;
+    color: #0a0a0a;
+    border-color: #d4a574;
+    font-weight: 700;
+  }
+  button.primary:hover { background: #e0b785; transform: translateY(-1px); }
+  button.primary.stop { background: #c4544c; border-color: #c4544c; color: #fff; }
+  button.primary.stop:hover { background: #d65a52; }
+  button.ghost { background: transparent; color: #d4a574; border-color: #2a2a2a; }
+  button.ghost:hover { border-color: #d4a574; }
+
+  .error {
+    background: #2a1010;
+    border: 1px solid #c4544c;
+    color: #f4b8b3;
+    padding: 14px 18px;
+    border-radius: 2px;
+    margin-bottom: 20px;
+    font-size: 14px;
+  }
+
+  .recording { border-color: #c4544c; }
+  .rec-indicator {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 16px;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    letter-spacing: 0.2em;
+    color: #c4544c;
+  }
+  .rec-indicator .dot {
+    width: 10px; height: 10px;
+    background: #c4544c;
+    border-radius: 50%;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  .rec-indicator .timer { margin-left: auto; color: #f5f5f0; font-size: 13px; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.85); }
+  }
+
+  .time-bar {
+    height: 4px;
+    background: #1a1a1a;
+    border-radius: 2px;
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .time-bar-fill { height: 100%; background: #c4544c; transition: width 0.25s linear; }
+  .remaining {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    color: #888;
+    letter-spacing: 0.1em;
+    margin-bottom: 20px;
+  }
+
+  .stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    margin-bottom: 24px;
+  }
+  .stat {
+    background: #0a0a0a;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    padding: 16px 20px;
+  }
+  .stat-num { font-size: 28px; font-style: italic; color: #d4a574; }
+  .stat-label {
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    letter-spacing: 0.15em;
+    color: #888;
+    text-transform: uppercase;
+    margin-top: 4px;
+  }
+
+  .progress {
+    background: #0a0a0a;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    height: 8px;
+    overflow: hidden;
+    margin-bottom: 12px;
+  }
+  .progress-bar { height: 100%; background: #d4a574; transition: width 0.4s ease; }
+  .progress-text {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    color: #888;
+  }
+
+  .steps { list-style: none; }
+  .steps li {
+    display: flex;
+    gap: 16px;
+    padding: 16px 0;
+    border-bottom: 1px solid #1f1f1d;
+    align-items: flex-start;
+  }
+  .steps li:last-child { border-bottom: none; }
+  .step-num {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    color: #d4a574;
+    letter-spacing: 0.1em;
+    padding-top: 4px;
+    min-width: 28px;
+  }
+  .step-body { flex: 1; min-width: 0; }
+  .editable .step-row .step-body {
+    cursor: pointer;
+    transition: opacity 0.15s;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: 2px;
+  }
+  .editable .step-row .step-body:hover {
+    background: #1a1a18;
+  }
+  .step-controls {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+    opacity: 0.35;
+    transition: opacity 0.2s;
+  }
+  .step-row:hover .step-controls { opacity: 1; }
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    background: transparent;
+    color: #d4a574;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    font-family: Georgia, serif;
+    font-size: 14px;
+    cursor: pointer;
+    letter-spacing: 0;
+    text-transform: none;
+    transition: all 0.15s;
+  }
+  .icon-btn:hover:not(:disabled) {
+    border-color: #d4a574;
+    background: #1a1a18;
+  }
+  .icon-btn:disabled {
+    opacity: 0.25;
+    cursor: not-allowed;
+  }
+  .icon-btn.danger { color: #c4544c; }
+  .icon-btn.danger:hover:not(:disabled) {
+    border-color: #c4544c;
+    background: #2a1010;
+  }
+  .edit-hint {
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: #666;
+    text-transform: uppercase;
+  }
+  .step-editing {
+    background: #1a1a18;
+    margin: 0 -16px;
+    padding: 16px !important;
+    border-radius: 2px;
+    border: 1px solid #d4a574 !important;
+  }
+  .edit-clicked-input,
+  .edit-purpose-input {
+    width: 100%;
+    background: #0a0a0a;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    padding: 10px 12px;
+    color: #f5f5f0;
+    font-family: Georgia, serif;
+    font-size: 15px;
+    margin-bottom: 8px;
+    transition: border-color 0.15s;
+  }
+  .edit-clicked-input {
+    color: #d4a574;
+    font-style: italic;
+    font-size: 16px;
+  }
+  .edit-purpose-input {
+    font-size: 14px;
+    resize: vertical;
+    line-height: 1.5;
+  }
+  .edit-clicked-input:focus,
+  .edit-purpose-input:focus {
+    outline: none;
+    border-color: #d4a574;
+  }
+  .edit-actions { display: flex; gap: 8px; margin-top: 4px; align-items: center; }
+  .edit-hint-inline {
+    margin-left: 8px;
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    color: #666;
+    letter-spacing: 0.05em;
+  }
+  button.tiny {
+    padding: 6px 14px;
+    font-size: 10px;
+  }
+  .edited-badge {
+    display: inline-block;
+    margin-left: 10px;
+    padding: 2px 8px;
+    border-radius: 2px;
+    background: #d4a574;
+    color: #0a0a0a;
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    font-style: normal;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    vertical-align: 2px;
+    text-transform: uppercase;
+  }
+  .step-clicked {
+    font-size: 17px;
+    font-style: italic;
+    color: #d4a574;
+    margin-bottom: 4px;
+  }
+  .frame-range-badge {
+    display: inline-block;
+    margin-left: 10px;
+    padding: 2px 8px;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    font-style: normal;
+    color: #888;
+    letter-spacing: 0.05em;
+    vertical-align: 2px;
+  }
+  .step-purpose { font-size: 14px; color: #aaa; line-height: 1.55; }
+
+  .actions { display: flex; gap: 10px; }
+
+  .flow-wrap {
+    background: #0a0a0a;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    padding: 24px;
+    overflow-x: auto;
+    min-height: 200px;
+  }
+  .flow-empty {
+    color: #666;
+    font-style: italic;
+    text-align: center;
+    padding: 40px 0;
+  }
+
+  .frame-log {
+    max-height: 480px;
+    overflow-y: auto;
+    border: 1px solid #2a2a2a;
+    border-radius: 2px;
+    background: #0a0a0a;
+  }
+  .frame-row {
+    display: flex;
+    gap: 16px;
+    padding: 12px 16px;
+    border-bottom: 1px solid #1f1f1d;
+    font-size: 13px;
+  }
+  .frame-row:last-child { border-bottom: none; }
+  .frame-row.noise { opacity: 0.45; }
+  .frame-num {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    color: #d4a574;
+    min-width: 32px;
+    padding-top: 2px;
+  }
+  .frame-meta { flex: 1; }
+  .frame-app { font-size: 13px; color: #f5f5f0; margin-bottom: 2px; }
+  .frame-app strong { color: #d4a574; font-weight: 500; font-style: italic; }
+  .frame-screen { color: #888; }
+  .noise-tag {
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    color: #c4544c;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    margin-left: 6px;
+  }
+  .click-tag {
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    color: #d4a574;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border: 1px solid #d4a574;
+    border-radius: 2px;
+  }
+  .frame-clicked { color: #ccc; font-size: 13px; line-height: 1.5; margin-top: 2px; }
+  .frame-why { color: #999; font-size: 12px; line-height: 1.5; margin-top: 1px; }
+  .frame-label {
+    color: #d4a574;
+    font-family: 'Courier New', monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .frame-data {
+    color: #888;
+    font-size: 12px;
+    font-style: italic;
+    margin-top: 2px;
+  }
+
+  .footer-actions { display: flex; justify-content: center; margin-top: 8px; }
+</style>
